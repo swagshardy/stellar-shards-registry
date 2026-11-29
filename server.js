@@ -4,14 +4,22 @@ const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
 
-// In-memory store (will reset on redeploy — we'll upgrade later)
+// Allow requests from your Shopify store
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Headers', 'Content-Type');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  if (req.method === 'OPTIONS') return res.sendStatus(200);
+  next();
+});
+
+// In-memory store
 const claims = {};
 
 app.get('/', (req, res) => {
   res.send('Stellar Shards Registry is running');
 });
 
-// Check if a serial is already claimed
 app.get('/check/:serial', (req, res) => {
   const serial = req.params.serial.toUpperCase();
   if (claims[serial]) {
@@ -20,7 +28,6 @@ app.get('/check/:serial', (req, res) => {
   res.json({ claimed: false });
 });
 
-// Claim a serial
 app.post('/claim', (req, res) => {
   const { serial, name, email } = req.body;
   if (!serial || !name || !email) {
