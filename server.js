@@ -6,6 +6,6 @@ app.get('/', (req, res) => {
   res.send('Stellar Shards Registry is running');
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on port ${PORT}`);
 });
