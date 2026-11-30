@@ -39,25 +39,40 @@ function normalizeSerial(raw) {
   return String(raw || '').trim().toUpperCase();
 }
 
+// Each collection/series has its own edition sizes. Add future series here.
+const SERIES = {
+  '2027': { title: '2027 Series', launch: 'February 2027', editions: OFFICIAL },
+};
+const TIER_ORDER = ['bronze', 'silver', 'gold'];
+const TIER_LABEL = { bronze: 'Bronze', silver: 'Silver', gold: 'Gold' };
+const PREFIX_FOR_TIER = { bronze: 'BZ', silver: 'SL', gold: 'GL' };
+
 function parseSerial(serial) {
   const key = normalizeSerial(serial);
-  const match = key.match(/^SS-2027-(BZ|SL|GL)-(\d{4})$/);
-  if (!match) {
-    return { serial: key, tier: null, editionSize: null };
+  const match = key.match(/^SS-(\d{4})-(BZ|SL|GL)-(\d{4})$/);
+  if (!match || !SERIES[match[1]]) {
+    return { serial: key, tier: null, editionSize: null, series: null };
   }
-  const meta = OFFICIAL[match[1]];
-  return { serial: key, tier: meta.tier, editionSize: meta.editionSize };
+  const meta = SERIES[match[1]].editions[match[2]];
+  const number = parseInt(match[3], 10);
+  if (!meta || number < 1 || number > meta.editionSize) {
+    return { serial: key, tier: null, editionSize: null, series: null };
+  }
+  return { serial: key, tier: meta.tier, editionSize: meta.editionSize, series: match[1], number };
 }
 
 function officialSerials() {
   const rows = [];
-  for (const [prefix, meta] of Object.entries(OFFICIAL)) {
-    for (let n = 1; n <= meta.editionSize; n += 1) {
-      rows.push({
-        serial: `SS-2027-${prefix}-${String(n).padStart(4, '0')}`,
-        tier: meta.tier,
-        editionSize: meta.editionSize,
-      });
+  for (const [series, info] of Object.entries(SERIES)) {
+    for (const [prefix, meta] of Object.entries(info.editions)) {
+      for (let n = 1; n <= meta.editionSize; n += 1) {
+        rows.push({
+          serial: `SS-${series}-${prefix}-${String(n).padStart(4, '0')}`,
+          tier: meta.tier,
+          editionSize: meta.editionSize,
+          series,
+        });
+      }
     }
   }
   return rows;
@@ -108,17 +123,40 @@ async function initSchema(client) {
       winner_owner_id UUID REFERENCES owners(id),
       shopify_order_id TEXT
     );
+
+    -- Additive changes only (safe on existing data).
+    ALTER TABLE shards ADD COLUMN IF NOT EXISTS series TEXT;
+
+    CREATE TABLE IF NOT EXISTS founders (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      email TEXT UNIQUE NOT NULL,
+      name TEXT,
+      source TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS edition_sales (
+      series TEXT NOT NULL,
+      tier TEXT NOT NULL CHECK (tier IN ('bronze', 'silver', 'gold')),
+      sold INTEGER NOT NULL DEFAULT 0 CHECK (sold >= 0),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (series, tier)
+    );
   `);
 
   const official = officialSerials();
   for (const row of official) {
     await client.query(
-      `INSERT INTO shards (serial, tier, edition_size, status)
-       VALUES ($1, $2, $3, 'unclaimed')
+      `INSERT INTO shards (serial, tier, edition_size, status, series)
+       VALUES ($1, $2, $3, 'unclaimed', $4)
        ON CONFLICT (serial) DO NOTHING`,
-      [row.serial, row.tier, row.editionSize]
+      [row.serial, row.tier, row.editionSize, row.series]
     );
   }
+  await client.query(
+    `UPDATE shards SET series = substring(serial from '^SS-([0-9]{4})-')
+     WHERE series IS NULL AND serial ~ '^SS-[0-9]{4}-'`
+  );
 }
 
 function parseShowName(value) {
@@ -216,11 +254,12 @@ async function seedFromBackup() {
 }
 
 const app = express();
+app.set('trust proxy', true);
 app.use(express.json());
 
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Headers', 'Content-Type');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, X-Admin-Key');
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   if (req.method === 'OPTIONS') return res.sendStatus(200);
   next();
@@ -332,9 +371,11 @@ app.get('/shard/:serial', async (req, res) => {
     const parsed = parseSerial(req.params.serial);
     const result = await pool.query(
       `SELECT s.serial, s.tier, s.edition_size, s.status, s.claimed_at, s.owner_name,
-              o.show_name, o.display_name
+              o.show_name, o.display_name,
+              (f.id IS NOT NULL) AS is_founder
        FROM shards s
        LEFT JOIN owners o ON o.id = s.current_owner_id
+       LEFT JOIN founders f ON o.email IS NOT NULL AND lower(f.email) = lower(o.email)
        WHERE s.serial = $1`,
       [parsed.serial]
     );
@@ -363,6 +404,7 @@ app.get('/shard/:serial', async (req, res) => {
       claimed,
       owner: showOwner ? (shard.display_name || shard.owner_name) : null,
       claimedAt: claimed ? shard.claimed_at : null,
+      founder: claimed && shard.is_founder === true,
       ownershipHistory: historyResult.rows.map((row) => ({
         transferredAt: row.transferred_at,
         from: row.from_show ? row.from_name : null,
@@ -374,6 +416,161 @@ app.get('/shard/:serial', async (req, res) => {
     console.error('GET /shard failed', err);
     res.status(500).json({ error: 'Internal server error' });
   }
+});
+
+// ---- Live edition counter -------------------------------------------------
+async function editionSummary(series) {
+  const info = SERIES[series];
+  const counts = await pool.query(
+    `SELECT tier,
+            count(*) FILTER (WHERE status = 'claimed')::int AS claimed,
+            count(*) FILTER (WHERE status = 'reserved_auction')::int AS reserved
+     FROM shards WHERE series = $1 GROUP BY tier`,
+    [series]
+  );
+  const sales = await pool.query('SELECT tier, sold FROM edition_sales WHERE series = $1', [series]);
+  const byTier = {};
+  counts.rows.forEach((r) => { byTier[r.tier] = r; });
+  const soldByTier = {};
+  sales.rows.forEach((r) => { soldByTier[r.tier] = r.sold; });
+  const tiers = TIER_ORDER.map((tier) => {
+    const meta = info.editions[PREFIX_FOR_TIER[tier]];
+    const claimed = byTier[tier] ? byTier[tier].claimed : 0;
+    const reserved = byTier[tier] ? byTier[tier].reserved : 0;
+    const sold = soldByTier[tier] || 0;
+    const taken = Math.min(meta.editionSize, Math.max(sold, claimed + reserved));
+    return {
+      tier,
+      label: TIER_LABEL[tier],
+      editionSize: meta.editionSize,
+      claimed,
+      sold,
+      remaining: meta.editionSize - taken,
+    };
+  });
+  return { series, title: info.title, launch: info.launch, tiers };
+}
+
+app.get('/editions', async (req, res) => {
+  try {
+    const series = String(req.query.series || '2027');
+    if (!SERIES[series]) return res.status(404).json({ error: 'Unknown series' });
+    res.set('Cache-Control', 'public, max-age=30');
+    res.json(await editionSummary(series));
+  } catch (err) {
+    console.error('GET /editions failed', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Admin: record how many of a tier have sold (e.g. synced from Shopify orders).
+app.post('/editions/sold', async (req, res) => {
+  const { adminKey, series = '2027', tier, sold } = req.body || {};
+  if (adminKey !== ADMIN_KEY) return res.status(403).json({ error: 'Unauthorized' });
+  const n = Number(sold);
+  if (!SERIES[series] || !TIER_ORDER.includes(tier) || !Number.isInteger(n) || n < 0) {
+    return res.status(400).json({ error: 'Need series, tier (bronze|silver|gold) and a whole-number sold' });
+  }
+  try {
+    await pool.query(
+      `INSERT INTO edition_sales (series, tier, sold, updated_at) VALUES ($1, $2, $3, now())
+       ON CONFLICT (series, tier) DO UPDATE SET sold = EXCLUDED.sold, updated_at = now()`,
+      [series, tier, n]
+    );
+    res.json(await editionSummary(series));
+  } catch (err) {
+    console.error('POST /editions/sold failed', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// ---- Hall of Owners (public; display names only when the owner opted in) --
+app.get('/hall', async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT s.serial, s.series, s.tier, s.claimed_at,
+              o.show_name, o.display_name, s.owner_name,
+              (f.id IS NOT NULL) AS is_founder
+       FROM shards s
+       LEFT JOIN owners o ON o.id = s.current_owner_id
+       LEFT JOIN founders f ON o.email IS NOT NULL AND lower(f.email) = lower(o.email)
+       WHERE s.status = 'claimed'
+       ORDER BY s.serial`
+    );
+    const rowsBySeries = {};
+    result.rows.forEach((row) => {
+      const parsed = parseSerial(row.serial);
+      if (!parsed.series) return;
+      (rowsBySeries[parsed.series] = rowsBySeries[parsed.series] || []).push({ row, parsed });
+    });
+    const seriesList = Object.keys(SERIES).sort().reverse().map((series) => {
+      const info = SERIES[series];
+      const items = rowsBySeries[series] || [];
+      return {
+        series,
+        title: info.title,
+        tiers: TIER_ORDER.map((tier) => {
+          const meta = info.editions[PREFIX_FOR_TIER[tier]];
+          const owners = items
+            .filter((it) => it.parsed.tier === tier)
+            .map(({ row, parsed }) => ({
+              serial: parsed.serial,
+              number: parsed.number,
+              name: row.show_name === true ? (row.display_name || row.owner_name || null) : null,
+              claimedAt: row.claimed_at,
+              founder: row.is_founder === true,
+            }));
+          return { tier, label: TIER_LABEL[tier], editionSize: meta.editionSize, claimedCount: owners.length, owners };
+        }),
+      };
+    });
+    res.set('Cache-Control', 'public, max-age=30');
+    res.json({ series: seriesList });
+  } catch (err) {
+    console.error('GET /hall failed', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// ---- Founders waitlist ----------------------------------------------------
+const founderHits = new Map();
+function rateLimited(ip) {
+  const now = Date.now();
+  const recent = (founderHits.get(ip) || []).filter((t) => now - t < 60 * 60 * 1000);
+  recent.push(now);
+  founderHits.set(ip, recent);
+  return recent.length > 20;
+}
+
+app.post('/founders', async (req, res) => {
+  const { email, name, source } = req.body || {};
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanName = String(name || '').trim().slice(0, 80);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.length > 254) {
+    return res.status(400).json({ error: 'Please enter a valid email' });
+  }
+  if (!cleanName) return res.status(400).json({ error: 'Please enter your name' });
+  if (rateLimited(req.ip)) {
+    return res.status(429).json({ error: 'Too many signups, try again later' });
+  }
+  try {
+    await pool.query(
+      `INSERT INTO founders (email, name, source) VALUES ($1, $2, $3)
+       ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name`,
+      [cleanEmail, cleanName, String(source || 'site').slice(0, 40)]
+    );
+    res.json({ success: true, message: "You're on the Founders list" });
+  } catch (err) {
+    console.error('POST /founders failed', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Admin: count / export founders (never public).
+app.get('/founders', async (req, res) => {
+  if (req.get('x-admin-key') !== ADMIN_KEY) return res.status(403).json({ error: 'Unauthorized' });
+  const result = await pool.query('SELECT email, name, source, created_at FROM founders ORDER BY created_at');
+  res.json({ count: result.rows.length, founders: result.rows });
 });
 
 async function start() {

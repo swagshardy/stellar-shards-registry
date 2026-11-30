@@ -328,6 +328,59 @@ async function run() {
     assert.ok(!JSON.stringify(shard.body).includes('new-public@example.com'));
   });
 
+  await check('founders signup validates and stores', async () => {
+    let r = await json(`${BASE}/founders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'bad', name: 'X' }) });
+    assert.strictEqual(r.status, 400);
+    r = await json(`${BASE}/founders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'New-Public@Example.com', name: 'Founder Fan' }) });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.body.success, true);
+    r = await json(`${BASE}/founders`);
+    assert.strictEqual(r.status, 403);
+    r = await json(`${BASE}/founders`, { headers: { 'X-Admin-Key': key } });
+    assert.strictEqual(r.body.count, 1);
+    assert.strictEqual(r.body.founders[0].email, 'new-public@example.com');
+  });
+
+  await check('shard shows founder badge flag without email', async () => {
+    const shard = await json(`${BASE}/shard/SS-2027-SL-0002`);
+    assert.strictEqual(shard.body.founder, true);
+    const other = await json(`${BASE}/shard/SS-2027-BZ-0001`);
+    assert.strictEqual(other.body.founder, false);
+  });
+
+  await check('hall lists claimed serials, public names only, grouped by series and tier order', async () => {
+    const { status, body } = await json(`${BASE}/hall`);
+    assert.strictEqual(status, 200);
+    const s = body.series[0];
+    assert.strictEqual(s.series, '2027');
+    assert.deepStrictEqual(s.tiers.map((t) => t.tier), ['bronze', 'silver', 'gold']);
+    const silver = s.tiers[1].owners.find((o) => o.serial === 'SS-2027-SL-0002');
+    assert.strictEqual(silver.name, 'New Public Owner');
+    assert.strictEqual(silver.founder, true);
+    const bronze = s.tiers[0].owners.find((o) => o.serial === 'SS-2027-BZ-0001');
+    assert.strictEqual(bronze.name, null);
+    const gold = s.tiers[2].owners.find((o) => o.serial === 'SS-2027-GL-0002');
+    assert.strictEqual(gold.name, null);
+    const text = JSON.stringify(body);
+    assert.ok(!text.includes('@'));
+    assert.ok(!text.includes('Private Owner'));
+    assert.ok(!text.includes('New Owner"'));
+  });
+
+  await check('editions counter uses max(sold, claimed)', async () => {
+    let { body } = await json(`${BASE}/editions`);
+    assert.deepStrictEqual(body.tiers.map((t) => [t.tier, t.editionSize]), [['bronze', 50], ['silver', 60], ['gold', 10]]);
+    const gold = body.tiers[2];
+    assert.strictEqual(gold.remaining, 10 - gold.claimed);
+    let r = await json(`${BASE}/editions/sold`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adminKey: 'nope', tier: 'gold', sold: 3 }) });
+    assert.strictEqual(r.status, 403);
+    r = await json(`${BASE}/editions/sold`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adminKey: key, tier: 'gold', sold: 3 }) });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.body.tiers[2].remaining, 7);
+    r = await json(`${BASE}/editions/sold`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adminKey: key, tier: 'gold', sold: 0 }) });
+    assert.strictEqual(r.body.tiers[2].remaining, 10 - gold.claimed);
+  });
+
   await check('data survives restart', async () => {
     await stopServer(server);
     server = await startServer();
