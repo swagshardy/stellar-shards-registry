@@ -599,8 +599,14 @@ function rateLimited(ip) {
   return recent.length > 20;
 }
 
-app.post('/founders', async (req, res) => {
-  const { email, name, source } = req.body || {};
+// Accepts JSON or a text/plain JSON body (navigator.sendBeacon from the storefront form,
+// which must not intercept the native submit so Shopify's hCaptcha can run).
+app.post('/founders', express.text({ type: 'text/plain', limit: '4kb' }), async (req, res) => {
+  let payload = req.body || {};
+  if (typeof payload === 'string') {
+    try { payload = JSON.parse(payload); } catch (e) { payload = {}; }
+  }
+  const { email, name, source } = payload;
   const cleanEmail = String(email || '').trim().toLowerCase();
   const cleanName = String(name || '').trim().slice(0, 80);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.length > 254) {

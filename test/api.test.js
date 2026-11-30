@@ -359,11 +359,14 @@ async function run() {
     r = await json(`${BASE}/founders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'New-Public@Example.com', name: 'Founder Fan' }) });
     assert.strictEqual(r.status, 200);
     assert.strictEqual(r.body.success, true);
+    r = await json(`${BASE}/founders`, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=UTF-8' }, body: JSON.stringify({ email: 'beacon@example.com', name: 'Beacon Fan' }) });
+    assert.strictEqual(r.status, 200);
     r = await json(`${BASE}/founders`);
     assert.strictEqual(r.status, 403);
     r = await json(`${BASE}/founders`, { headers: { 'X-Admin-Key': key } });
-    assert.strictEqual(r.body.count, 1);
+    assert.strictEqual(r.body.count, 2);
     assert.strictEqual(r.body.founders[0].email, 'new-public@example.com');
+    assert.strictEqual(r.body.founders[1].email, 'beacon@example.com');
   });
 
   await check('shard shows founder badge flag without email', async () => {
