@@ -259,6 +259,75 @@ async function run() {
     });
   });
 
+  await check('claim without showName hides public name', async () => {
+    const shard = await json(`${BASE}/shard/SS-2027-BZ-0001`);
+    assert.strictEqual(shard.body.claimed, true);
+    assert.strictEqual(shard.body.owner, null);
+    assert.ok(!JSON.stringify(shard.body).includes('new@example.com'));
+  });
+
+  await check('claim with showName true returns public display name', async () => {
+    const { status, body } = await json(`${BASE}/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serial: 'SS-2027-SL-0002',
+        name: 'Public Owner',
+        email: 'public-owner@example.com',
+        showName: true,
+      }),
+    });
+    assert.strictEqual(status, 200);
+    const shard = await json(`${BASE}/shard/SS-2027-SL-0002`);
+    assert.strictEqual(shard.body.claimed, true);
+    assert.strictEqual(shard.body.owner, 'Public Owner');
+    assert.ok(!Object.prototype.hasOwnProperty.call(shard.body, 'email'));
+    assert.ok(!JSON.stringify(shard.body).includes('public-owner@example.com'));
+  });
+
+  await check('claim with showName false stays private', async () => {
+    const { status } = await json(`${BASE}/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serial: 'SS-2027-GL-0002',
+        name: 'Private Owner',
+        email: 'private-owner@example.com',
+        showName: false,
+      }),
+    });
+    assert.strictEqual(status, 200);
+    const shard = await json(`${BASE}/shard/SS-2027-GL-0002`);
+    assert.strictEqual(shard.body.claimed, true);
+    assert.strictEqual(shard.body.owner, null);
+    assert.ok(!JSON.stringify(shard.body).includes('Private Owner'));
+    assert.ok(!JSON.stringify(shard.body).includes('private-owner@example.com'));
+  });
+
+  await check('transfer with showName true exposes new owner name', async () => {
+    const { status, body } = await json(`${BASE}/transfer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serial: 'SS-2027-SL-0002',
+        newName: 'New Public Owner',
+        newEmail: 'new-public@example.com',
+        showName: true,
+        adminKey: key,
+      }),
+    });
+    assert.strictEqual(status, 200);
+    assert.deepStrictEqual(body, {
+      success: true,
+      message: 'Ownership transferred',
+      serial: 'SS-2027-SL-0002',
+      newOwner: 'New Public Owner',
+    });
+    const shard = await json(`${BASE}/shard/SS-2027-SL-0002`);
+    assert.strictEqual(shard.body.owner, 'New Public Owner');
+    assert.ok(!JSON.stringify(shard.body).includes('new-public@example.com'));
+  });
+
   await check('data survives restart', async () => {
     await stopServer(server);
     server = await startServer();
@@ -270,8 +339,12 @@ async function run() {
     });
     const shard = await json(`${BASE}/shard/SS-2027-BZ-0001`);
     assert.strictEqual(shard.body.claimed, true);
+    assert.strictEqual(shard.body.owner, null);
     assert.strictEqual(shard.body.ownershipHistory.length, 1);
     assert.ok(!JSON.stringify(shard.body).includes('new@example.com'));
+    const publicShard = await json(`${BASE}/shard/SS-2027-SL-0002`);
+    assert.strictEqual(publicShard.body.owner, 'New Public Owner');
+    assert.ok(!JSON.stringify(publicShard.body).includes('new-public@example.com'));
   });
 
   await stopServer(server);

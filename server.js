@@ -121,13 +121,19 @@ async function initSchema(client) {
   }
 }
 
-async function upsertOwner(client, email, displayName) {
+function parseShowName(value) {
+  return value === true || value === 'true' || value === 1 || value === '1';
+}
+
+async function upsertOwner(client, email, displayName, showName) {
   const result = await client.query(
-    `INSERT INTO owners (email, display_name)
-     VALUES ($1, $2)
-     ON CONFLICT (email) DO UPDATE SET display_name = EXCLUDED.display_name
+    `INSERT INTO owners (email, display_name, show_name)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (email) DO UPDATE SET
+       display_name = EXCLUDED.display_name,
+       show_name = EXCLUDED.show_name
      RETURNING *`,
-    [email, displayName]
+    [email, displayName, showName === true]
   );
   return result.rows[0];
 }
@@ -239,7 +245,7 @@ app.get('/check/:serial', async (req, res) => {
 });
 
 app.post('/claim', async (req, res) => {
-  const { serial, name, email } = req.body || {};
+  const { serial, name, email, showName } = req.body || {};
   if (!serial || !name || !email) {
     return res.status(400).json({ error: 'Missing serial, name, or email' });
   }
@@ -253,7 +259,7 @@ app.post('/claim', async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'This serial is already claimed', owner: shard.owner_name });
     }
-    const owner = await upsertOwner(client, email, name);
+    const owner = await upsertOwner(client, email, name, parseShowName(showName));
     await client.query(
       `UPDATE shards
        SET status = 'claimed',
@@ -275,7 +281,7 @@ app.post('/claim', async (req, res) => {
 });
 
 app.post('/transfer', async (req, res) => {
-  const { serial, newName, newEmail, adminKey } = req.body || {};
+  const { serial, newName, newEmail, adminKey, showName } = req.body || {};
   if (adminKey !== ADMIN_KEY) {
     return res.status(403).json({ error: 'Unauthorized' });
   }
@@ -297,7 +303,7 @@ app.post('/transfer', async (req, res) => {
       return res.status(404).json({ error: 'Serial not found' });
     }
 
-    const newOwner = await upsertOwner(client, newEmail, newName);
+    const newOwner = await upsertOwner(client, newEmail, newName, parseShowName(showName));
     await client.query(
       `INSERT INTO transfers (serial, from_owner_id, to_owner_id)
        VALUES ($1, $2, $3)`,
