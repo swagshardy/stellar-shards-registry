@@ -1,0 +1,289 @@
+const assert = require('assert');
+const { spawn } = require('child_process');
+const path = require('path');
+const { Client } = require('pg');
+
+const ROOT = path.join(__dirname, '..');
+const PORT = 3456;
+const BASE = `http://127.0.0.1:${PORT}`;
+const DATABASE_URL = process.env.TEST_DATABASE_URL || 'postgres://box:ss_local_test@127.0.0.1:5432/stellar_shards_test';
+
+function adminKey() {
+  return process.env.TEST_ADMIN_KEY || require('fs').readFileSync(path.join(ROOT, 'server.js'), 'utf8').match(/process\.env\.ADMIN_KEY \|\| '([^']+)'/)[1];
+}
+
+async function json(url, options) {
+  const res = await fetch(url, options);
+  const text = await res.text();
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch (err) {
+    body = text;
+  }
+  return { status: res.status, body, headers: res.headers };
+}
+
+function startServer() {
+  return new Promise((resolve, reject) => {
+    const child = spawn('node', ['server.js'], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        PORT: String(PORT),
+        DATABASE_URL,
+        PGSSLMODE: 'disable',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let ready = false;
+    const onData = (buf) => {
+      const line = buf.toString();
+      if (line.includes('Server running on port') && !ready) {
+        ready = true;
+        resolve(child);
+      }
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', (buf) => {
+      process.stderr.write(buf);
+    });
+    child.on('exit', (code) => {
+      if (!ready) reject(new Error(`server exited before ready: ${code}`));
+    });
+    setTimeout(() => {
+      if (!ready) reject(new Error('server start timed out'));
+    }, 10000);
+  });
+}
+
+function stopServer(child) {
+  return new Promise((resolve) => {
+    if (!child || child.killed) return resolve();
+    child.on('exit', () => resolve());
+    child.kill('SIGTERM');
+    setTimeout(() => {
+      if (!child.killed) child.kill('SIGKILL');
+    }, 2000);
+  });
+}
+
+async function resetDb() {
+  const admin = new Client({ connectionString: 'postgres://box:ss_local_test@127.0.0.1:5432/stellar_shards' });
+  await admin.connect();
+  await admin.query('DROP DATABASE IF EXISTS stellar_shards_test');
+  await admin.query('CREATE DATABASE stellar_shards_test OWNER box');
+  await admin.end();
+}
+
+async function run() {
+  await resetDb();
+  let server = await startServer();
+  const key = adminKey();
+  const failures = [];
+
+  async function check(name, fn) {
+    try {
+      await fn();
+      console.log(`ok  ${name}`);
+    } catch (err) {
+      failures.push(name);
+      console.error(`fail ${name}: ${err.message}`);
+    }
+  }
+
+  await check('health text', async () => {
+    const res = await fetch(BASE + '/');
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(await res.text(), 'Stellar Shards Registry is running');
+  });
+
+  await check('unclaimed check shape', async () => {
+    const { status, body } = await json(`${BASE}/check/SS-2027-BZ-0001`);
+    assert.strictEqual(status, 200);
+    assert.deepStrictEqual(body, { claimed: false });
+  });
+
+  await check('check is case insensitive', async () => {
+    const { body } = await json(`${BASE}/check/ss-2027-bz-0001`);
+    assert.deepStrictEqual(body, { claimed: false });
+  });
+
+  await check('claim validation', async () => {
+    const { status, body } = await json(`${BASE}/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serial: 'SS-2027-BZ-0001' }),
+    });
+    assert.strictEqual(status, 400);
+    assert.deepStrictEqual(body, { error: 'Missing serial, name, or email' });
+  });
+
+  await check('claim success shape', async () => {
+    const { status, body } = await json(`${BASE}/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serial: 'ss-2027-bz-0001',
+        name: 'Test Owner',
+        email: 'owner@example.com',
+      }),
+    });
+    assert.strictEqual(status, 200);
+    assert.deepStrictEqual(body, {
+      success: true,
+      message: 'Serial claimed',
+      serial: 'SS-2027-BZ-0001',
+    });
+  });
+
+  await check('claimed check includes owner and email', async () => {
+    const { status, body } = await json(`${BASE}/check/SS-2027-BZ-0001`);
+    assert.strictEqual(status, 200);
+    assert.deepStrictEqual(body, {
+      claimed: true,
+      owner: 'Test Owner',
+      email: 'owner@example.com',
+    });
+  });
+
+  await check('duplicate claim is 409', async () => {
+    const { status, body } = await json(`${BASE}/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serial: 'SS-2027-BZ-0001',
+        name: 'Someone Else',
+        email: 'other@example.com',
+      }),
+    });
+    assert.strictEqual(status, 409);
+    assert.deepStrictEqual(body, {
+      error: 'This serial is already claimed',
+      owner: 'Test Owner',
+    });
+  });
+
+  await check('public shard hides email and name until opt-in', async () => {
+    const { status, body } = await json(`${BASE}/shard/SS-2027-BZ-0001`);
+    assert.strictEqual(status, 200);
+    assert.strictEqual(body.serial, 'SS-2027-BZ-0001');
+    assert.strictEqual(body.tier, 'bronze');
+    assert.strictEqual(body.editionSize, 50);
+    assert.strictEqual(body.claimed, true);
+    assert.strictEqual(body.owner, null);
+    assert.ok(body.claimedAt);
+    assert.ok(Array.isArray(body.ownershipHistory));
+    assert.ok(!Object.prototype.hasOwnProperty.call(body, 'email'));
+    assert.ok(!JSON.stringify(body).includes('owner@example.com'));
+    assert.ok(!JSON.stringify(body).includes('other@example.com'));
+  });
+
+  await check('unclaimed shard has no email', async () => {
+    const { body } = await json(`${BASE}/shard/SS-2027-GL-0001`);
+    assert.strictEqual(body.claimed, false);
+    assert.strictEqual(body.tier, 'gold');
+    assert.strictEqual(body.owner, null);
+    assert.ok(!Object.prototype.hasOwnProperty.call(body, 'email'));
+  });
+
+  await check('transfer rejects bad admin key', async () => {
+    const { status, body } = await json(`${BASE}/transfer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serial: 'SS-2027-BZ-0001',
+        newName: 'New Owner',
+        newEmail: 'new@example.com',
+        adminKey: 'wrong-key',
+      }),
+    });
+    assert.strictEqual(status, 403);
+    assert.deepStrictEqual(body, { error: 'Unauthorized' });
+  });
+
+  await check('transfer missing fields', async () => {
+    const { status, body } = await json(`${BASE}/transfer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serial: 'SS-2027-BZ-0001',
+        adminKey: key,
+      }),
+    });
+    assert.strictEqual(status, 400);
+    assert.deepStrictEqual(body, { error: 'Missing serial, newName, or newEmail' });
+  });
+
+  await check('transfer of unclaimed is 404', async () => {
+    const { status, body } = await json(`${BASE}/transfer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serial: 'SS-2027-GL-0001',
+        newName: 'New Owner',
+        newEmail: 'new@example.com',
+        adminKey: key,
+      }),
+    });
+    assert.strictEqual(status, 404);
+    assert.deepStrictEqual(body, { error: 'Serial not found' });
+  });
+
+  await check('transfer success shape', async () => {
+    const { status, body } = await json(`${BASE}/transfer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serial: 'SS-2027-BZ-0001',
+        newName: 'New Owner',
+        newEmail: 'new@example.com',
+        adminKey: key,
+      }),
+    });
+    assert.strictEqual(status, 200);
+    assert.deepStrictEqual(body, {
+      success: true,
+      message: 'Ownership transferred',
+      serial: 'SS-2027-BZ-0001',
+      newOwner: 'New Owner',
+    });
+  });
+
+  await check('check after transfer', async () => {
+    const { body } = await json(`${BASE}/check/SS-2027-BZ-0001`);
+    assert.deepStrictEqual(body, {
+      claimed: true,
+      owner: 'New Owner',
+      email: 'new@example.com',
+    });
+  });
+
+  await check('data survives restart', async () => {
+    await stopServer(server);
+    server = await startServer();
+    const { body } = await json(`${BASE}/check/SS-2027-BZ-0001`);
+    assert.deepStrictEqual(body, {
+      claimed: true,
+      owner: 'New Owner',
+      email: 'new@example.com',
+    });
+    const shard = await json(`${BASE}/shard/SS-2027-BZ-0001`);
+    assert.strictEqual(shard.body.claimed, true);
+    assert.strictEqual(shard.body.ownershipHistory.length, 1);
+    assert.ok(!JSON.stringify(shard.body).includes('new@example.com'));
+  });
+
+  await stopServer(server);
+
+  if (failures.length) {
+    console.error(`\n${failures.length} failed`);
+    process.exit(1);
+  }
+  console.log('\nall tests passed');
+}
+
+run().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
