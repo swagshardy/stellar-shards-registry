@@ -201,15 +201,21 @@ async function ensureShard(client, parsed) {
   return result.rows[0];
 }
 
+// Public-safe claim lookup: never selects email. Owner name only when the owner opted in.
 async function getClaim(serial) {
   const result = await pool.query(
-    `SELECT s.serial, s.status, s.owner_name, s.claimed_at, o.email
+    `SELECT s.serial, s.status, s.claimed_at, o.show_name,
+            COALESCE(o.display_name, s.owner_name) AS public_name
      FROM shards s
      LEFT JOIN owners o ON o.id = s.current_owner_id
      WHERE s.serial = $1`,
     [serial]
   );
   return result.rows[0] || null;
+}
+
+function publicOwnerName(row) {
+  return row && row.show_name === true && row.public_name ? row.public_name : null;
 }
 
 async function seedFromBackup() {
@@ -310,7 +316,7 @@ app.get('/check/:serial', async (req, res) => {
     const serial = normalizeSerial(req.params.serial);
     const claim = await getClaim(serial);
     if (claim && claim.status === 'claimed') {
-      return res.json({ claimed: true, owner: claim.owner_name, email: claim.email });
+      return res.json({ claimed: true, owner: publicOwnerName(claim) });
     }
     res.json({ claimed: false });
   } catch (err) {
@@ -332,7 +338,8 @@ app.post('/claim', async (req, res) => {
     const shard = await ensureShard(client, parsed);
     if (shard.status === 'claimed') {
       await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'This serial is already claimed', owner: shard.owner_name });
+      const existing = await getClaim(parsed.serial);
+      return res.status(409).json({ error: 'This serial is already claimed', owner: publicOwnerName(existing) });
     }
     const owner = await upsertOwner(client, email, name, parseShowName(showName));
     await client.query(

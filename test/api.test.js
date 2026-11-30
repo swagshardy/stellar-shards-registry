@@ -137,14 +137,12 @@ async function run() {
     });
   });
 
-  await check('claimed check includes owner and email', async () => {
+  await check('claimed check never leaks email or a private name', async () => {
     const { status, body } = await json(`${BASE}/check/SS-2027-BZ-0001`);
     assert.strictEqual(status, 200);
-    assert.deepStrictEqual(body, {
-      claimed: true,
-      owner: 'Test Owner',
-      email: 'owner@example.com',
-    });
+    assert.deepStrictEqual(body, { claimed: true, owner: null });
+    assert.ok(!JSON.stringify(body).includes('owner@example.com'));
+    assert.ok(!JSON.stringify(body).includes('Test Owner'));
   });
 
   await check('duplicate claim is 409', async () => {
@@ -160,7 +158,7 @@ async function run() {
     assert.strictEqual(status, 409);
     assert.deepStrictEqual(body, {
       error: 'This serial is already claimed',
-      owner: 'Test Owner',
+      owner: null,
     });
   });
 
@@ -252,11 +250,7 @@ async function run() {
 
   await check('check after transfer', async () => {
     const { body } = await json(`${BASE}/check/SS-2027-BZ-0001`);
-    assert.deepStrictEqual(body, {
-      claimed: true,
-      owner: 'New Owner',
-      email: 'new@example.com',
-    });
+    assert.deepStrictEqual(body, { claimed: true, owner: null });
   });
 
   await check('claim without showName hides public name', async () => {
@@ -412,15 +406,28 @@ async function run() {
     assert.strictEqual(r.body.tiers[2].remaining, 10 - gold.claimed);
   });
 
+  await check('privacy audit: no public endpoint returns any email', async () => {
+    const pub = await json(`${BASE}/check/SS-2027-SL-0002`);
+    assert.deepStrictEqual(pub.body, { claimed: true, owner: 'New Public Owner' });
+    const dup = await json(`${BASE}/claim`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ serial: 'SS-2027-GL-0002', name: 'X', email: 'x@example.com' }) });
+    assert.strictEqual(dup.status, 409);
+    assert.strictEqual(dup.body.owner, null);
+    const urls = ['/check/SS-2027-BZ-0001', '/check/SS-2027-SL-0002', '/check/SS-2027-GL-0002',
+      '/shard/SS-2027-BZ-0001', '/shard/SS-2027-SL-0002', '/shard/SS-2027-GL-0002',
+      '/hall', '/editions', '/founders', '/dossier/preview/gold'];
+    for (const u of urls) {
+      const res = await fetch(BASE + u);
+      const text = await res.text();
+      assert.ok(!/[A-Za-z0-9._%+-]+@example\.com/i.test(text), `${u} leaked an email`);
+      assert.ok(!text.includes('Private Owner'), `${u} leaked a private name`);
+    }
+  });
+
   await check('data survives restart', async () => {
     await stopServer(server);
     server = await startServer();
     const { body } = await json(`${BASE}/check/SS-2027-BZ-0001`);
-    assert.deepStrictEqual(body, {
-      claimed: true,
-      owner: 'New Owner',
-      email: 'new@example.com',
-    });
+    assert.deepStrictEqual(body, { claimed: true, owner: null });
     const shard = await json(`${BASE}/shard/SS-2027-BZ-0001`);
     assert.strictEqual(shard.body.claimed, true);
     assert.strictEqual(shard.body.owner, null);
