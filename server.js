@@ -1,5 +1,6 @@
 const express = require('express');
 const { Pool } = require('pg');
+const { buildDossier, sendEmail } = require('./dossier');
 
 const PORT = process.env.PORT || 3000;
 // Keep the existing transfer key as the default so current admin transfers
@@ -142,6 +143,16 @@ async function initSchema(client) {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       PRIMARY KEY (series, tier)
     );
+
+    CREATE TABLE IF NOT EXISTS emails_sent (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      serial TEXT,
+      kind TEXT NOT NULL,
+      owner_id UUID REFERENCES owners(id),
+      sent BOOLEAN NOT NULL,
+      detail TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
   `);
 
   const official = officialSerials();
@@ -253,6 +264,31 @@ async function seedFromBackup() {
   return seeded;
 }
 
+async function isFounder(email) {
+  if (!email) return false;
+  const r = await pool.query('SELECT 1 FROM founders WHERE lower(email) = lower($1)', [email]);
+  return r.rows.length > 0;
+}
+
+async function sendClaimDossier(parsed, owner, name) {
+  if (!parsed.tier) return;
+  const dossier = buildDossier({
+    serial: parsed.serial,
+    tier: parsed.tier,
+    number: parsed.number,
+    editionSize: parsed.editionSize,
+    name,
+    founder: await isFounder(owner.email),
+  });
+  if (!dossier) return;
+  const result = await sendEmail({ to: owner.email, ...dossier });
+  await pool.query(
+    'INSERT INTO emails_sent (serial, kind, owner_id, sent, detail) VALUES ($1, $2, $3, $4, $5)',
+    [parsed.serial, 'dossier', owner.id, result.sent, result.sent ? result.id : result.reason]
+  );
+  console.log(`dossier ${parsed.serial}: ${result.sent ? 'sent' : 'not sent (' + result.reason + ')'}`);
+}
+
 const app = express();
 app.set('trust proxy', true);
 app.use(express.json());
@@ -310,6 +346,7 @@ app.post('/claim', async (req, res) => {
     );
     await client.query('COMMIT');
     res.json({ success: true, message: 'Serial claimed', serial: parsed.serial });
+    sendClaimDossier(parsed, owner, name).catch((err) => console.error('dossier failed', err));
   } catch (err) {
     await client.query('ROLLBACK');
     console.error('POST /claim failed', err);
@@ -366,6 +403,18 @@ app.post('/transfer', async (req, res) => {
   }
 });
 
+function buildChain(shard, transfers) {
+  const nameIf = (show, name) => (show === true && name ? name : null);
+  const firstOwner = transfers.length
+    ? nameIf(transfers[0].from_show, transfers[0].from_name)
+    : nameIf(shard.show_name, shard.display_name || shard.owner_name);
+  const chain = [{ event: 'claimed', date: shard.claimed_at, owner: firstOwner }];
+  transfers.forEach((t) => {
+    chain.push({ event: 'transferred', date: t.transferred_at, owner: nameIf(t.to_show, t.to_name) });
+  });
+  return chain;
+}
+
 app.get('/shard/:serial', async (req, res) => {
   try {
     const parsed = parseSerial(req.params.serial);
@@ -405,6 +454,7 @@ app.get('/shard/:serial', async (req, res) => {
       owner: showOwner ? (shard.display_name || shard.owner_name) : null,
       claimedAt: claimed ? shard.claimed_at : null,
       founder: claimed && shard.is_founder === true,
+      chainOfCustody: claimed ? buildChain(shard, historyResult.rows) : [],
       ownershipHistory: historyResult.rows.map((row) => ({
         transferredAt: row.transferred_at,
         from: row.from_show ? row.from_name : null,
@@ -571,6 +621,29 @@ app.get('/founders', async (req, res) => {
   if (req.get('x-admin-key') !== ADMIN_KEY) return res.status(403).json({ error: 'Unauthorized' });
   const result = await pool.query('SELECT email, name, source, created_at FROM founders ORDER BY created_at');
   res.json({ count: result.rows.length, founders: result.rows });
+});
+
+// ---- Owner dossier email: preview and admin test send -------------------
+app.get('/dossier/preview/:tier', (req, res) => {
+  const tier = String(req.params.tier).toLowerCase();
+  const prefix = PREFIX_FOR_TIER[tier];
+  if (!prefix) return res.status(404).send('Unknown tier');
+  const meta = OFFICIAL[prefix];
+  const d = buildDossier({ serial: `SS-2027-${prefix}-0001`, tier, number: 1, editionSize: meta.editionSize, name: 'Sample Owner', founder: true });
+  res.type('html').send(d.html);
+});
+
+app.post('/dossier/test', async (req, res) => {
+  const { adminKey, tier = 'gold', to } = req.body || {};
+  if (adminKey !== ADMIN_KEY) return res.status(403).json({ error: 'Unauthorized' });
+  const prefix = PREFIX_FOR_TIER[tier];
+  if (!prefix || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(to || ''))) {
+    return res.status(400).json({ error: 'Need tier and a valid to address' });
+  }
+  const meta = OFFICIAL[prefix];
+  const d = buildDossier({ serial: `SS-2027-${prefix}-0001`, tier, number: 1, editionSize: meta.editionSize, name: 'Test Owner', founder: false });
+  const result = await sendEmail({ to, subject: `[TEST] ${d.subject}`, html: d.html, text: d.text });
+  res.status(result.sent ? 200 : 503).json(result);
 });
 
 async function start() {

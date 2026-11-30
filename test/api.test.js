@@ -328,6 +328,37 @@ async function run() {
     assert.ok(!JSON.stringify(shard.body).includes('new-public@example.com'));
   });
 
+  await check('chain of custody: claim then transfers, names only when public', async () => {
+    const pub = await json(`${BASE}/shard/SS-2027-SL-0002`);
+    const chain = pub.body.chainOfCustody;
+    assert.strictEqual(chain.length, 2);
+    assert.strictEqual(chain[0].event, 'claimed');
+    assert.strictEqual(chain[0].owner, 'Public Owner');
+    assert.ok(chain[0].date);
+    assert.strictEqual(chain[1].event, 'transferred');
+    assert.strictEqual(chain[1].owner, 'New Public Owner');
+    const priv = await json(`${BASE}/shard/SS-2027-BZ-0001`);
+    assert.strictEqual(priv.body.chainOfCustody[0].owner, null);
+    assert.strictEqual(priv.body.chainOfCustody[1].owner, null);
+    assert.ok(!JSON.stringify(priv.body).includes('@'));
+    const un = await json(`${BASE}/shard/SS-2027-GL-0005`);
+    assert.deepStrictEqual(un.body.chainOfCustody, []);
+  });
+
+  await check('dossier preview and test-send guard', async () => {
+    const res = await fetch(`${BASE}/dossier/preview/gold`);
+    const html = await res.text();
+    assert.strictEqual(res.status, 200);
+    assert.ok(html.includes('Sovereign of the Eternal Dominion'));
+    assert.ok(html.includes('gold-plated zinc alloy'));
+    assert.ok(html.includes('/pages/shard?serial=SS-2027-GL-0001'));
+    let r = await json(`${BASE}/dossier/test`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adminKey: 'x', to: 'a@b.co' }) });
+    assert.strictEqual(r.status, 403);
+    r = await json(`${BASE}/dossier/test`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adminKey: key, to: 'a@b.co' }) });
+    assert.strictEqual(r.status, 503);
+    assert.strictEqual(r.body.reason, 'RESEND_API_KEY not set');
+  });
+
   await check('founders signup validates and stores', async () => {
     let r = await json(`${BASE}/founders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'bad', name: 'X' }) });
     assert.strictEqual(r.status, 400);

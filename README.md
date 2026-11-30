@@ -19,6 +19,11 @@ Requires `DATABASE_URL` (PostgreSQL). The official 120 serials are seeded as unc
 - `GET /founders` — admin export (header `X-Admin-Key`)
 - `/shard/:serial` also returns `founder: true` when the current owner joined the founders waitlist with the same email
 
+- `/shard/:serial` returns `chainOfCustody`: `[{ event: 'claimed'|'transferred', date, owner }]`; `owner` is a display name only when that owner opted in, otherwise null. Never emails.
+- Owner dossier email: after each successful `/claim`, the registry emails the owner their lore rank (Bronze = Vanguard of the Dominion, Silver = Star Commander, Gold = Sovereign of the Eternal Dominion), serial, edition number and Showcase link. Sends via Resend only when `RESEND_API_KEY` is set (`MAIL_FROM`, default `Stellar Shards <registry@stellarshards.org>`; `MAIL_REPLY_TO`, default Beastconnect@outlook.com). Every attempt is logged in the `emails_sent` table.
+- `GET /dossier/preview/:tier` — sample dossier HTML (no real owner data)
+- `POST /dossier/test` — admin: `{ adminKey, tier, to }` sends a [TEST] dossier to one address
+
 Series live in the `SERIES` map in `server.js`; add a new entry for future editions.
 
 Serial format for the 2027 edition: `SS-2027-BZ-0001` through `BZ-0050`, `SL-0001` through `SL-0060`, and `GL-0001` through `GL-0010`. Lookups are case-insensitive.
